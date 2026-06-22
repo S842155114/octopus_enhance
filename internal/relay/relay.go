@@ -236,16 +236,17 @@ func parseRequest(c *gin.Context, inboundType llm.APIFormat, inAdapter transform
 }
 
 // normalizeMessages cleans up messages before forwarding:
-// 1. Converts "developer" role to "system" for providers that don't support it.
-// 2. Removes assistant messages that have no content, no tool calls, and no reasoning content.
+//  1. Converts "developer" role to "system" for providers that don't support it.
+//  2. Removes assistant messages that have no content, no tool calls, and no reasoning content.
+//  3. Merges consecutive assistant messages that both carry tool_calls without text content;
+//     this repairs parallel tool calls that were split across multiple stream chunks.
 func normalizeMessages(msgs []llm.Message) []llm.Message {
 	if len(msgs) == 0 {
 		return msgs
 	}
+	// Step 1 & 2: normalize roles and drop empty assistants.
 	filtered := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
-		// "developer" role is an OpenAI o-series extension; normalize to "system" for
-		// providers (xinference, older OpenAI-compatible APIs, etc.) that reject it.
 		if m.Role == "developer" {
 			m.Role = "system"
 		}
@@ -258,7 +259,45 @@ func normalizeMessages(msgs []llm.Message) []llm.Message {
 		}
 		filtered = append(filtered, m)
 	}
-	return filtered
+	// Step 3: merge consecutive assistant messages that both carry only tool_calls.
+	if len(filtered) < 2 {
+		return filtered
+	}
+	merged := make([]llm.Message, 0, len(filtered))
+	i := 0
+	for i < len(filtered) {
+		m := filtered[i]
+		if m.Role != "assistant" || m.Content.Content != nil && *m.Content.Content != "" || len(m.Content.MultipleContent) > 0 || len(m.ToolCalls) == 0 {
+			merged = append(merged, m)
+			i++
+			continue
+		}
+		// Current is an assistant that has tool_calls but no text content; peek ahead
+		// and absorb consecutive tool-call-only assistants into the same message.
+		j := i + 1
+		for j < len(filtered) {
+			next := filtered[j]
+			if next.Role != "assistant" ||
+				(next.Content.Content != nil && *next.Content.Content != "") ||
+				len(next.Content.MultipleContent) > 0 ||
+				len(next.ToolCalls) == 0 {
+				break
+			}
+			j++
+		}
+		if j > i+1 {
+			// Merge tool_calls from i..j-1 into message i.
+			for k := i + 1; k < j; k++ {
+				m.ToolCalls = append(m.ToolCalls, filtered[k].ToolCalls...)
+				if filtered[k].ReasoningContent != nil {
+					m.ReasoningContent = filtered[k].ReasoningContent
+				}
+			}
+		}
+		merged = append(merged, m)
+		i = j
+	}
+	return merged
 }
 
 // forward 转发请求到上游服务
