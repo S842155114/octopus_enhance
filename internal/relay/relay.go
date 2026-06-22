@@ -237,24 +237,27 @@ func parseRequest(c *gin.Context, inboundType llm.APIFormat, inAdapter transform
 
 // normalizeMessages cleans up messages before forwarding:
 //  1. Converts "developer" role to "system" for providers that don't support it.
-//  2. Removes assistant messages that have no content, no tool calls, and no reasoning content.
-//  3. Merges consecutive assistant messages that both carry tool_calls without text content;
-//     this repairs parallel tool calls that were split across multiple stream chunks.
+//  2. Drops messages whose content is empty and carry no other meaningful payload
+//     (no tool_calls, no reasoning, no refusal). Tool-role messages are always kept
+//     because their tool_call_id is meaningful even with empty content.
+//  3. Merges consecutive assistant messages that both carry tool_calls without text
+//     content; this repairs parallel tool calls split across multiple stream chunks.
 func normalizeMessages(msgs []llm.Message) []llm.Message {
 	if len(msgs) == 0 {
 		return msgs
 	}
-	// Step 1 & 2: normalize roles and drop empty assistants.
+	// Step 1 & 2: normalize roles and drop empty messages.
 	filtered := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
 		if m.Role == "developer" {
 			m.Role = "system"
 		}
-		if m.Role == "assistant" &&
-			(m.Content.Content == nil || *m.Content.Content == "") &&
-			len(m.Content.MultipleContent) == 0 &&
-			len(m.ToolCalls) == 0 &&
-			(m.ReasoningContent == nil || *m.ReasoningContent == "") {
+		emptyContent := (m.Content.Content == nil || *m.Content.Content == "") &&
+			len(m.Content.MultipleContent) == 0
+		noPayload := len(m.ToolCalls) == 0 &&
+			(m.ReasoningContent == nil || *m.ReasoningContent == "") &&
+			m.Refusal == ""
+		if emptyContent && noPayload && m.Role != "tool" {
 			continue
 		}
 		filtered = append(filtered, m)
