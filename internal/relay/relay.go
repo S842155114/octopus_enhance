@@ -230,7 +230,35 @@ func parseRequest(c *gin.Context, inboundType llm.APIFormat, inAdapter transform
 		internalRequest.RawRequest = httpRequest
 	}
 
+	internalRequest.Messages = normalizeMessages(internalRequest.Messages)
+
 	return internalRequest, nil
+}
+
+// normalizeMessages cleans up messages before forwarding:
+// 1. Converts "developer" role to "system" for providers that don't support it.
+// 2. Removes assistant messages that have no content, no tool calls, and no reasoning content.
+func normalizeMessages(msgs []llm.Message) []llm.Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+	filtered := make([]llm.Message, 0, len(msgs))
+	for _, m := range msgs {
+		// "developer" role is an OpenAI o-series extension; normalize to "system" for
+		// providers (xinference, older OpenAI-compatible APIs, etc.) that reject it.
+		if m.Role == "developer" {
+			m.Role = "system"
+		}
+		if m.Role == "assistant" &&
+			(m.Content.Content == nil || *m.Content.Content == "") &&
+			len(m.Content.MultipleContent) == 0 &&
+			len(m.ToolCalls) == 0 &&
+			(m.ReasoningContent == nil || *m.ReasoningContent == "") {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	return filtered
 }
 
 // forward 转发请求到上游服务
